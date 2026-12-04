@@ -82,3 +82,7 @@ python3 -m unittest discover -s tests -v
 
 - `docs/architecture.md` — multi-model architecture, `delegate`, `cmd-guard`, egress allowlisting, and update tracking.
 - `rules/AGENTS.md`, `rules/orchestrator.md`, `rules/agents/*.md` — agent contracts and role prompts.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
