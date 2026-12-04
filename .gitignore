@@ -1,0 +1,6 @@
+home/
+.run/
+config.env
+egress-proxy/filter.local
+__pycache__/
+*.pyc

@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# gh wrapper: enforces harness merge/approve/workflow-run bans (exit 126) and
+# reads the short-lived GitHub App token refreshed on the host by harness.sh.
+set -euo pipefail
+
+block() {
+  printf 'BLOCKED by harness policy: %s\n' "$1" >&2
+  exit 126
+}
+
+check_gh_policy() {
+  local -a pos=()
+  local expect_val=0
+  local arg
+  for arg in "$@"; do
+    if (( expect_val )); then
+      expect_val=0
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      -R|--repo)
+        expect_val=1
+        ;;
+      -*) ;;
+      *)
+        pos+=("$arg")
+        [[ ${#pos[@]} -ge 2 ]] && break
+        ;;
+    esac
+  done
+
+  local cmd1="${pos[0]:-}"
+  local cmd2="${pos[1]:-}"
+
+  if [[ "$cmd1" == "pr" && "$cmd2" == "merge" ]]; then
+    block "gh pr merge is forbidden"
+  fi
+
+  if [[ "$cmd1" == "pr" && "$cmd2" == "review" ]]; then
+    for arg in "$@"; do
+      case "$arg" in
+        --approve|-a|-[a-zA-Z]*a*)
+          block "gh pr review --approve is forbidden"
+          ;;
+      esac
+    done
+  fi
+
+  if [[ "$cmd1" == "workflow" && "$cmd2" == "run" ]]; then
+    block "gh workflow run is forbidden"
+  fi
+
+  if [[ "$cmd1" == "api" ]]; then
+    for arg in "$@"; do
+      if [[ "$arg" =~ pulls/[^[:space:]]*/merge ]] || [[ "$arg" == *enablePullRequestAutoMerge* ]] || [[ "$arg" == *mergePullRequest* ]]; then
+        block "gh api merge operation is forbidden"
+      fi
+    done
+  fi
+}
+
+resolve_real_gh() {
+  if [[ -x /usr/local/libexec/gh ]]; then
+    printf '%s\n' /usr/local/libexec/gh
+    return 0
+  fi
+  local self_dir real_self_dir
+  self_dir="$(cd "$(dirname "$0")" && pwd -P)"
+  real_self_dir="$(dirname "$(realpath "$0")")"
+  local IFS=:
+  local dir candidate resolved_dir
+  for dir in $PATH; do
+    [[ -z "$dir" ]] && continue
+    resolved_dir="$(cd "$dir" 2>/dev/null && pwd -P)" || continue
+    [[ "$resolved_dir" == "$self_dir" || "$resolved_dir" == "$real_self_dir" ]] && continue
+    candidate="$dir/gh"
+    if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  printf 'gh-wrapper: real gh binary not found\n' >&2
+  exit 127
+}
+
+check_gh_policy "$@"
+
+if [[ -s /run/harness/gh/token ]]; then
+  GH_TOKEN="$(cat /run/harness/gh/token)"
+  export GH_TOKEN
+fi
+
+REAL_GH="$(resolve_real_gh)"
+exec "$REAL_GH" "$@"

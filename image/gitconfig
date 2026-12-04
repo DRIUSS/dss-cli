@@ -1,0 +1,6 @@
+# System git config of the sandbox. git asks for the GitHub App token on every call, so a refreshed token is picked up.
+[credential "https://github.com"]
+	helper = "!f() { test \"$1\" = get && test -s /run/harness/gh/token && echo username=x-access-token && echo password=$(cat /run/harness/gh/token); }; f"
+[url "https://github.com/"]
+	insteadOf = git@github.com:
+	insteadOf = ssh://git@github.com/

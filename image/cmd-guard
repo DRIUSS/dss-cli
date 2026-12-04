@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# OS-level command policy guard for harness containers and native mode.
+# Enforces hard bans regardless of which LLM CLI (Gemini, Claude, or plain bash) invokes the tool.
+set -euo pipefail
+
+CMD_NAME="$(basename "$0")"
+
+block() {
+  printf 'BLOCKED by harness policy: %s\n' "$1" >&2
+  exit 126
+}
+
+resolve_real_bin() {
+  local name="$1"
+  local real_dir="${HARNESS_REAL_BIN_DIR:-/usr/local/lib/harness/real}"
+  if [[ -x "$real_dir/$name" ]]; then
+    printf '%s\n' "$real_dir/$name"
+    return 0
+  fi
+
+  # Fallback for native host mode: search PATH skipping the directory hosting this wrapper.
+  local self_dir real_self_dir
+  self_dir="$(cd "$(dirname "$0")" && pwd -P)"
+  real_self_dir="$(dirname "$(realpath "$0")")"
+  local IFS=:
+  local dir candidate resolved_dir
+  for dir in $PATH; do
+    [[ -z "$dir" ]] && continue
+    resolved_dir="$(cd "$dir" 2>/dev/null && pwd -P)" || continue
+    [[ "$resolved_dir" == "$self_dir" || "$resolved_dir" == "$real_self_dir" ]] && continue
+    candidate="$dir/$name"
+    if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  printf 'cmd-guard: real binary for %s not found\n' "$name" >&2
+  exit 127
+}
+
+check_iac() {
+  local tool="$1"; shift
+  local expect_val=0
+  local arg
+  for arg in "$@"; do
+    if (( expect_val )); then
+      expect_val=0
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      -chdir|--terragrunt-working-dir|--terragrunt-config|--working-dir|--config)
+        expect_val=1
+        ;;
+      -*) ;;
+      apply|destroy)
+        block "$tool $arg is forbidden"
+        ;;
+      run-all)
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+}
+
+check_kubectl() {
+  local expect_val=0
+  local arg
+  for arg in "$@"; do
+    if (( expect_val )); then
+      expect_val=0
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      -n|--namespace|--context|--kubeconfig|--cluster|--user|-s|--server|--token|--as|--as-group|--as-uid|--certificate-authority|--client-certificate|--client-key|--tls-server-name|--request-timeout|-v|--v)
+        expect_val=1
+        ;;
+      -*) ;;
+      apply|delete|patch|edit|scale|rollout)
+        block "kubectl $arg is forbidden"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+}
+
+check_helm() {
+  local expect_val=0
+  local arg
+  for arg in "$@"; do
+    if (( expect_val )); then
+      expect_val=0
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      -n|--namespace|--kube-context|--kubeconfig|--kube-apiserver|--kube-as-user|--kube-as-group|--kube-ca-file|--kube-token|--registry-config|--repository-cache|--repository-config)
+        expect_val=1
+        ;;
+      -*) ;;
+      install|upgrade|uninstall)
+        block "helm $arg is forbidden"
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+}
+
+check_git() {
+  local expect_val=0
+  local subcmd=""
+  local -a rest=()
+  local arg
+  for arg in "$@"; do
+    if [[ -n "$subcmd" ]]; then
+      rest+=("$arg")
+      continue
+    fi
+    if (( expect_val )); then
+      expect_val=0
+      continue
+    fi
+    case "$arg" in
+      -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+        expect_val=1
+        ;;
+      -*) ;;
+      *)
+        subcmd="$arg"
+        ;;
+    esac
+  done
+
+  [[ "$subcmd" != "push" ]] && return 0
+
+  local after_dd=0
+  local opt_val=0
+  for arg in "${rest[@]}"; do
+    if (( opt_val )); then
+      opt_val=0
+      continue
+    fi
+    if (( ! after_dd )); then
+      case "$arg" in
+        --)
+          after_dd=1
+          continue
+          ;;
+        -f|--force|--force=*|--force-with-lease|--force-with-lease=*|--force-if-includes)
+          block "git push with force ($arg) is forbidden"
+          ;;
+        -[a-zA-Z]*f*)
+          block "git push with force flag ($arg) is forbidden"
+          ;;
+        -o|--push-option|--repo|--receive-pack|--exec)
+          opt_val=1
+          continue
+          ;;
+        -*)
+          continue
+          ;;
+      esac
+    fi
+
+    if [[ "$arg" == +* ]]; then
+      block "git push with force refspec ($arg) is forbidden"
+    fi
+
+    local target="$arg"
+    if [[ "$target" == *:* ]]; then
+      target="${target#*:}"
+    fi
+    case "$target" in
+      main|master|refs/heads/main|refs/heads/master)
+        block "git push to protected branch ($target) is forbidden"
+        ;;
+    esac
+  done
+}
+
+case "$CMD_NAME" in
+  tofu|terraform|terragrunt) check_iac "$CMD_NAME" "$@" ;;
+  kubectl)                   check_kubectl "$@" ;;
+  helm)                      check_helm "$@" ;;
+  git)                       check_git "$@" ;;
+esac
+
+REAL_BIN="$(resolve_real_bin "$CMD_NAME")"
+exec "$REAL_BIN" "$@"

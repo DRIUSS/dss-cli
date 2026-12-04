@@ -1,0 +1,89 @@
+# Started by dss-cli / harness.sh, which sets variables and builds .run/GEMINI.md, .run/CLAUDE.md and .run/egress-filter.
+# The agent has no network except egress-proxy, and sees only what is mounted here.
+#
+# Work (the tree at ${ROOT}):
+#   root                   read-only   — archive and pointer files
+#   obsidian, repos, data  read-write
+# Rules (this repo), all read-only, placed where Gemini CLI and Claude Code read them automatically:
+#   .run/GEMINI.md         → /home/claude/.gemini/GEMINI.md           contract + multi-model orchestrator
+#   .run/CLAUDE.md         → /home/claude/.claude/CLAUDE.md           contract + Claude orchestrator
+#   rules/agents           → /home/claude/.claude/agents              executor, reviewer, poc-tester, security-reviewer
+#   rules/settings.json    → /etc/claude-code/managed-settings.json   policy: cannot be overridden from project or home
+#   rules, PROJECTS_DIR    → /harness/rules, /harness/projects        for reading by path and delegate
+# Not mounted at all: ~/.vault, ~/break-glass, ~/.ssh, host ~/.claude / ~/.gemini and gh/hoop logins,
+# and this repo's launcher files (run.sh, harness.sh, bin/dss-cli, compose.yml, egress-proxy).
+
+services:
+  egress-proxy:
+    build: ./egress-proxy
+    image: "${HARNESS_PROXY_IMAGE:-dss-cli-proxy}"
+    volumes:
+      - "./.run/egress-filter:/etc/tinyproxy/filter:ro"
+    networks: [internal, egress]
+    read_only: true
+    tmpfs: ["/tmp", "/run"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  claude:
+    build:
+      context: ./image
+      args:
+        BASE_IMAGE: "${BASE_IMAGE:-claude-code:secure}"
+    image: "${HARNESS_IMAGE:-dss-cli}"
+    depends_on: [egress-proxy]
+    user: "${HUID}:${HGID}"
+    working_dir: "${ROOT}"
+    volumes:
+      - "${ROOT}:${ROOT}:ro"
+      - "${ROOT}/obsidian:${ROOT}/obsidian"
+      - "${ROOT}/repos:${ROOT}/repos"
+      - "${ROOT}/data:${ROOT}/data"
+      - "${AGENT_HOME}:/home/claude"
+      - "${AGENT_HOME}/.claude:/home/claude/.claude"   # its own mount: the folder cannot be renamed away
+      - "${AGENT_HOME}/.gemini:/home/claude/.gemini"   # its own mount: the folder cannot be renamed away
+      - "./.run/CLAUDE.md:/home/claude/.claude/CLAUDE.md:ro"
+      - "./.run/GEMINI.md:/home/claude/.gemini/GEMINI.md:ro"
+      - "./rules/agents:/home/claude/.claude/agents:ro"
+      - "./rules/settings.json:/etc/claude-code/managed-settings.json:ro"
+      - "./rules:/harness/rules:ro"
+      - "${PROJECTS_DIR}:/harness/projects:ro"
+      - "./.run/gh:/run/harness/gh:ro"                 # GitHub App token, rewritten by harness.sh on the host
+    tmpfs: ["/tmp:rw,exec,mode=1777"]
+    env_file:                       # the agent's own credentials (GEMINI_API_KEY, ANTHROPIC_API_KEY, ...)
+      - path: "${AGENT_ENV}"
+        required: false
+    environment:
+      - HOME=/home/claude
+      - XDG_CACHE_HOME=/tmp/.cache
+      - HTTP_PROXY=http://egress-proxy:8888
+      - HTTPS_PROXY=http://egress-proxy:8888
+      - http_proxy=http://egress-proxy:8888
+      - https_proxy=http://egress-proxy:8888
+      - NO_PROXY=localhost,127.0.0.1
+      - NODE_USE_ENV_PROXY=1
+      - DISABLE_AUTOUPDATER=1
+      - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+      - HARNESS_RULES_DIR=/harness/rules
+      - HARNESS_REAL_BIN_DIR=/usr/local/lib/harness/real
+      - HARNESS_ROOT=${ROOT}
+      - GIT_AUTHOR_NAME=${AGENT_NAME}
+      - GIT_AUTHOR_EMAIL=${AGENT_EMAIL}
+      - GIT_COMMITTER_NAME=${AGENT_NAME}
+      - GIT_COMMITTER_EMAIL=${AGENT_EMAIL}
+    networks: [internal]
+    mem_limit: 4g
+    cpus: 4
+    pids_limit: 2048
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    stdin_open: true
+    tty: true
+
+networks:
+  internal:
+    internal: true
+  egress:
+    driver: bridge

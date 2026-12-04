@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""dss-cli: unified onboarding, config, update checks, diagnostics and launcher for the multi-model security harness."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import datetime
+import getpass
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+CONFIG_FILE = REPO_DIR / "config.env"
+HARNESS_SH = REPO_DIR / "harness.sh"
+UPDATE_CACHE_FILE = REPO_DIR / ".run" / "update-check.json"
+UPDATE_CACHE_TTL_SECONDS = 86400  # 24 hours
+IMAGE_MAX_AGE_DAYS = 14
+
+CONFIG_KEYS = [
+    ("HARNESS_ROOT", "Workspace tree containing obsidian/, repos/, data/"),
+    ("AGENT_ENV", "Agent credentials file (chmod 600)"),
+    ("GH_APP_DIR", "GitHub App credentials directory (optional)"),
+    ("PROJECTS_DIR", "Private projects rules directory mounted at /harness/projects (empty = ./projects)"),
+    ("HARNESS_IMAGE", "Prebuilt sandbox Docker image from registry (empty = local build)"),
+    ("HARNESS_PROXY_IMAGE", "Prebuilt egress-proxy Docker image from registry (empty = local build)"),
+    ("BASE_IMAGE", "Base Docker image used for local builds"),
+    ("AGENT_NAME", "Git author/committer name inside the sandbox"),
+    ("AGENT_EMAIL", "Git author/committer email inside the sandbox"),
+    ("GEMINI_MODEL", "Default Gemini model"),
+    ("CLAUDE_MODEL", "Default Claude model"),
+    ("DEFAULT_RUNTIME", "Default runtime (docker|native)"),
+    ("DEFAULT_MODE", "Default mode (sec-mod|claude-mod)"),
+]
+
+SECRET_KEYS = [
+    ("GEMINI_API_KEY", "Required for sec-mod (Gemini orchestrator, poc-tester, security-reviewer)"),
+    ("ANTHROPIC_API_KEY", "Claude API key (optional if using Claude OAuth)"),
+    ("HOOP_TOKEN", "Hoop token (optional)"),
+]
+
+BUILD_ARG_MAP = {
+    "gh": "GH_VERSION",
+    "nuclei": "NUCLEI_VERSION",
+    "nuclei-templates": "NUCLEI_TEMPLATES_VERSION",
+    "katana": "KATANA_VERSION",
+    "httpx": "HTTPX_VERSION",
+    "tlsx": "TLSX_VERSION",
+    "ffuf": "FFUF_VERSION",
+    "dalfox": "DALFOX_VERSION",
+}
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(text: str, code: str) -> str:
+    if not use_color():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def bold(text: str) -> str:
+    return c(text, "1")
+
+
+def cyan(text: str) -> str:
+    return c(text, "36")
+
+
+def green(text: str) -> str:
+    return c(text, "32")
+
+
+def yellow(text: str) -> str:
+    return c(text, "33")
+
+
+def red(text: str) -> str:
+    return c(text, "31")
+
+
+def dim(text: str) -> str:
+    return c(text, "2")
+
+
+def expand_vars(val: str) -> str:
+    if not val:
+        return ""
+    home = os.path.expanduser("~")
+    val = val.replace("$HOME", home).replace("${HOME}", home)
+    return os.path.expanduser(val)
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    if not path.is_file():
+        return data
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                data[k] = v
+    except OSError:
+        pass
+    return data
+
+
+def default_config() -> dict[str, str]:
+    home = os.path.expanduser("~")
+    return {
+        "HARNESS_ROOT": os.path.join(home, "workspace"),
+        "AGENT_ENV": os.path.join(home, ".config", "dss-cli", "agent.env"),
+        "GH_APP_DIR": os.path.join(home, ".config", "dss-cli"),
+        "PROJECTS_DIR": "",
+        "HARNESS_IMAGE": "",
+        "HARNESS_PROXY_IMAGE": "",
+        "BASE_IMAGE": "claude-code:secure",
+        "AGENT_NAME": "dss-sec-bot[bot]",
+        "AGENT_EMAIL": "dss-sec-bot@users.noreply.github.com",
+        "GEMINI_MODEL": "gemini-4-neon",
+        "CLAUDE_MODEL": "opus",
+        "DEFAULT_RUNTIME": "docker",
+        "DEFAULT_MODE": "sec-mod",
+    }
+
+
+def load_effective_config() -> dict[str, str]:
+    cfg = default_config()
+    path_keys = ("HARNESS_ROOT", "AGENT_ENV", "GH_APP_DIR", "PROJECTS_DIR")
+    file_cfg = parse_env_file(CONFIG_FILE)
+    for k, v in file_cfg.items():
+        cfg[k] = expand_vars(v) if k in path_keys else v
+    for k in cfg:
+        env_val = os.environ.get(k)
+        if env_val:
+            cfg[k] = expand_vars(env_val) if k in path_keys else env_val
+    return cfg
+
+
+def save_config_file(cfg: dict[str, str]) -> None:
+    lines = [
+        "# Local configuration for dss-cli (generated by dss-cli; gitignored).",
+    ]
+    for key, _ in CONFIG_KEYS:
+        val = cfg.get(key, "")
+        lines.append(f"{key}={shlex.quote(val)}")
+    CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def update_secret_file(env_path: Path, updates: dict[str, str]) -> None:
+    """Update selected keys in agent.env while preserving existing entries and 0600 permissions."""
+    if not updates:
+        return
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(env_path.parent, 0o700)
+    except OSError:
+        pass
+
+    existing_lines: list[str] = []
+    if env_path.is_file():
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for raw in existing_lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            check = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            k = check.split("=", 1)[0].strip()
+            if k in remaining:
+                new_lines.append(f"{k}={remaining.pop(k)}")
+                continue
+        new_lines.append(raw)
+
+    for k, v in remaining.items():
+        new_lines.append(f"{k}={v}")
+
+    tmp_path = env_path.with_suffix(env_path.suffix + ".tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(new_lines) + "\n")
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp_path, env_path)
+    os.chmod(env_path, 0o600)
+
+
+def check_key_present(key: str, agent_env_data: dict[str, str]) -> bool:
+    return bool(os.environ.get(key) or agent_env_data.get(key))
+
+
+def normalize_version(ver: str) -> str:
+    return ver.strip().lstrip("vV")
+
+
+def version_tuple(ver: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", normalize_version(ver))
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def is_outdated(installed: str, latest: str) -> bool:
+    inst = normalize_version(installed)
+    lat = normalize_version(latest)
+    if not inst or not lat:
+        return False
+    if inst == lat:
+        return False
+    return version_tuple(inst) < version_tuple(lat)
+
+
+def get_sandbox_image_name(cfg: dict[str, str]) -> str:
+    return cfg.get("HARNESS_IMAGE") or "dss-cli"
+
+
+def get_image_id(image_name: str) -> str | None:
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def read_image_versions_manifest(image_name: str) -> dict | None:
+    try:
+        res = subprocess.run(
+            ["docker", "run", "--rm", "--entrypoint", "cat", image_name, "/etc/harness-versions.json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return json.loads(res.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def fetch_latest_github_tag(repo: str) -> str | None:
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    headers = {"User-Agent": "dss-cli"}
+    gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.load(resp)
+            tag = data.get("tag_name")
+            return normalize_version(tag) if isinstance(tag, str) else None
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+
+
+def fetch_latest_npm_version(pkg: str) -> str | None:
+    url = f"https://registry.npmjs.org/{pkg}/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": "dss-cli"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.load(resp)
+            ver = data.get("version")
+            return normalize_version(ver) if isinstance(ver, str) else None
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+
+
+def compute_update_report(cfg: dict[str, str], force: bool = False) -> dict | None:
+    """Compare installed Docker image package versions against upstream latest releases."""
+    image_name = get_sandbox_image_name(cfg)
+    image_id = get_image_id(image_name)
+    if not image_id:
+        return None
+
+    now = int(time.time())
+    if not force and UPDATE_CACHE_FILE.is_file():
+        try:
+            cached = json.loads(UPDATE_CACHE_FILE.read_text(encoding="utf-8"))
+            if (
+                cached.get("image_id") == image_id
+                and (now - int(cached.get("checked_at", 0))) < UPDATE_CACHE_TTL_SECONDS
+            ):
+                return cached
+        except (OSError, ValueError):
+            pass
+
+    manifest = read_image_versions_manifest(image_name)
+    if not manifest or not isinstance(manifest.get("packages"), dict):
+        return {
+            "image": image_name,
+            "image_id": image_id,
+            "checked_at": now,
+            "manifest_missing": True,
+            "outdated": [],
+            "packages": {},
+        }
+
+    pkgs = manifest["packages"]
+    tasks: dict[str, tuple[str, str]] = {}
+    for name, meta in pkgs.items():
+        if not isinstance(meta, dict) or meta.get("pinned"):
+            continue
+        source = meta.get("source")
+        if source == "github" and meta.get("repo"):
+            tasks[name] = ("github", meta["repo"])
+        elif source == "npm":
+            tasks[name] = ("npm", name)
+
+    latest_map: dict[str, str | None] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        future_to_name = {
+            pool.submit(
+                fetch_latest_github_tag if kind == "github" else fetch_latest_npm_version,
+                target,
+            ): name
+            for name, (kind, target) in tasks.items()
+        }
+        for fut in concurrent.futures.as_completed(future_to_name):
+            name = future_to_name[fut]
+            try:
+                latest_map[name] = fut.result()
+            except Exception:
+                latest_map[name] = None
+
+    results: dict[str, dict] = {}
+    outdated: list[dict] = []
+    for name, meta in pkgs.items():
+        installed = normalize_version(str(meta.get("version", "")))
+        latest = latest_map.get(name)
+        status = "pinned" if meta.get("pinned") else "ok"
+        if latest and is_outdated(installed, latest):
+            status = "outdated"
+            outdated.append({"name": name, "installed": installed, "latest": latest})
+        elif name in tasks and latest is None:
+            status = "unreachable"
+        results[name] = {
+            "installed": installed,
+            "latest": latest or "",
+            "status": status,
+        }
+
+    age_days = None
+    built_at = manifest.get("built_at")
+    if isinstance(built_at, str):
+        try:
+            dt = datetime.datetime.strptime(built_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc
+            )
+            age_days = (datetime.datetime.now(datetime.timezone.utc) - dt).days
+        except ValueError:
+            pass
+
+    report = {
+        "image": image_name,
+        "image_id": image_id,
+        "built_at": built_at or "",
+        "age_days": age_days,
+        "checked_at": now,
+        "manifest_missing": False,
+        "outdated": outdated,
+        "packages": results,
+    }
+
+    try:
+        UPDATE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        UPDATE_CACHE_FILE.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return report
+
+
+def print_update_report(report: dict) -> None:
+    if report.get("manifest_missing"):
+        print(yellow(f"Sandbox image '{report['image']}' has no /etc/harness-versions.json manifest."))
+        print(dim("Run `dss-cli update` to rebuild with the latest packages and version tracking."))
+        return
+
+    built = report.get("built_at") or "unknown"
+    age = report.get("age_days")
+    age_str = f" ({age}d old)" if isinstance(age, int) else ""
+    print(bold(f"Package freshness ({report['image']}, built {built}{age_str}):"))
+    print(f"  {'Package':<20} {'Installed':<14} {'Latest':<14} Status")
+    print(f"  {'-'*20} {'-'*14} {'-'*14} {'-'*12}")
+    for name, info in report.get("packages", {}).items():
+        inst = info.get("installed") or "-"
+        lat = info.get("latest") or "-"
+        st = info.get("status", "ok")
+        if st == "outdated":
+            st_colored = yellow("UPDATE")
+        elif st == "pinned":
+            st_colored = dim("pinned")
+        elif st == "unreachable":
+            st_colored = dim("unchecked")
+        else:
+            st_colored = green("up-to-date")
+        print(f"  {name:<20} {inst:<14} {lat:<14} {st_colored}")
+
+
+def maybe_prompt_updates(cfg: dict[str, str], runtime: str) -> None:
+    if runtime != "docker" or not sys.stdin.isatty():
+        return
+    if os.environ.get("HARNESS_SKIP_UPDATE_CHECK") == "1":
+        return
+
+    report = compute_update_report(cfg, force=False)
+    if not report:
+        return
+
+    outdated = report.get("outdated", [])
+    age_days = report.get("age_days")
+    stale_image = isinstance(age_days, int) and age_days >= IMAGE_MAX_AGE_DAYS
+
+    if not report.get("manifest_missing") and not outdated and not stale_image:
+        return
+
+    print()
+    if report.get("manifest_missing"):
+        print(yellow("Sandbox image is missing version metadata (older build)."))
+    else:
+        if outdated:
+            summary = ", ".join(f"{o['name']} {o['installed']}->{o['latest']}" for o in outdated)
+            print(yellow(f"Updates available ({len(outdated)}): {summary}"))
+        if stale_image:
+            print(yellow(f"Sandbox image is {age_days} days old (nuclei-templates / base packages may be stale)."))
+
+    action_desc = "pull latest registry image" if cfg.get("HARNESS_IMAGE") else "rebuild sandbox image with latest packages"
+    ans = input(f"Update now ({action_desc})? [y/N]: ").strip().lower()
+    if ans in ("y", "yes"):
+        cmd_update(report=report)
+
+
+def cmd_check_updates() -> int:
+    cfg = load_effective_config()
+    report = compute_update_report(cfg, force=True)
+    if not report:
+        print(yellow(f"Sandbox image '{get_sandbox_image_name(cfg)}' is not built/pulled locally yet."))
+        print(dim("Run `dss-cli doctor` or `dss-cli update` to build it."))
+        return 1
+    print_update_report(report)
+    if report.get("manifest_missing") or report.get("outdated"):
+        print()
+        print("Run `dss-cli update` to refresh the sandbox image.")
+        return 1
+    return 0
+
+
+def cmd_update(report: dict | None = None) -> int:
+    cfg = load_effective_config()
+    if cfg.get("HARNESS_IMAGE"):
+        print(bold("Pulling prebuilt registry image(s)..."))
+        res = subprocess.run([str(HARNESS_SH), "--pull"])
+        if res.returncode == 0:
+            UPDATE_CACHE_FILE.unlink(missing_ok=True)
+        return res.returncode
+
+    if report is None:
+        report = compute_update_report(cfg, force=True) or {}
+
+    build_args: list[str] = []
+    pkgs = report.get("packages", {})
+    for pkg_name, arg_name in BUILD_ARG_MAP.items():
+        latest = pkgs.get(pkg_name, {}).get("latest")
+        if latest:
+            build_args.extend(["--build-arg", f"{arg_name}={latest}"])
+    build_args.extend(["--build-arg", "GEMINI_CLI_VERSION=latest"])
+    build_args.extend(["--build-arg", f"BASE_IMAGE={cfg['BASE_IMAGE']}"])
+
+    env = os.environ.copy()
+    env["COMPOSE_PROJECT_NAME"] = "dss-cli"
+    env["BASE_IMAGE"] = cfg["BASE_IMAGE"]
+    env["ROOT"] = cfg["HARNESS_ROOT"]
+    env["PROJECTS_DIR"] = cfg.get("PROJECTS_DIR") or str(REPO_DIR / "projects")
+    env["AGENT_HOME"] = str(REPO_DIR / "home")
+    env["AGENT_ENV"] = cfg["AGENT_ENV"]
+    env["HUID"] = str(os.getuid())
+    env["HGID"] = str(os.getgid())
+    env["AGENT_NAME"] = cfg.get("AGENT_NAME", "dss-sec-bot[bot]")
+    env["AGENT_EMAIL"] = cfg.get("AGENT_EMAIL", "dss-sec-bot@users.noreply.github.com")
+
+    print(bold("Rebuilding sandbox image with latest upstream package versions..."))
+    cmd = ["docker", "compose", "-f", str(REPO_DIR / "compose.yml"), "build", "--no-cache", *build_args, "claude"]
+    res = subprocess.run(cmd, cwd=str(REPO_DIR), env=env)
+    if res.returncode == 0:
+        UPDATE_CACHE_FILE.unlink(missing_ok=True)
+        print(green("Sandbox image updated successfully."))
+    return res.returncode
+
+
+def print_banner() -> None:
+    print(bold(cyan("============================================================")))
+    print(bold(cyan("  DSS Security Harness  (dss-cli)")))
+    print(bold(cyan("============================================================")))
+
+
+def print_config_summary(cfg: dict[str, str]) -> None:
+    agent_env_path = Path(cfg["AGENT_ENV"])
+    agent_env = parse_env_file(agent_env_path)
+    oauth_docker = (REPO_DIR / "home" / ".claude" / ".credentials.json").is_file()
+    oauth_native = (Path.home() / ".claude" / ".credentials.json").is_file()
+    gh_app_ok = (
+        (Path(cfg["GH_APP_DIR"]) / "github-app.env").is_file()
+        and (Path(cfg["GH_APP_DIR"]) / "github-app.pem").is_file()
+    )
+
+    print(bold("Configuration:"))
+    print(f"  config.env         : {CONFIG_FILE} ({'present' if CONFIG_FILE.is_file() else 'not created, using defaults'})")
+    for key, _ in CONFIG_KEYS:
+        val = cfg.get(key, "")
+        if not val:
+            if "IMAGE" in key:
+                shown = dim("(unset — local build)")
+            elif key == "PROJECTS_DIR":
+                shown = dim("(unset — ./projects)")
+            else:
+                shown = dim("(empty)")
+        else:
+            shown = val
+        print(f"  {key:<19}: {shown}")
+
+    print()
+    print(bold("Auth & integrations status (names only, no secret values):"))
+    gem_ok = check_key_present("GEMINI_API_KEY", agent_env)
+    ant_ok = check_key_present("ANTHROPIC_API_KEY", agent_env)
+    print(f"  GEMINI_API_KEY     : {green('set') if gem_ok else yellow('not set')}")
+    print(f"  ANTHROPIC_API_KEY  : {green('set') if ant_ok else dim('not set')}")
+    print(
+        f"  Claude OAuth       : docker={green('present') if oauth_docker else dim('absent')}, "
+        f"native={green('present') if oauth_native else dim('absent')}"
+    )
+    print(f"  GitHub App         : {green('present') if gh_app_ok else dim('absent')}")
+    for extra in ("HOOP_TOKEN", "AWS_ACCESS_KEY_ID"):
+        ok = check_key_present(extra, agent_env)
+        print(f"  {extra:<19}: {green('set') if ok else dim('not set')}")
+
+
+def prompt_line(label: str, default: str) -> str:
+    hint = f" [{default}]" if default else " [empty]"
+    raw = input(f"  {label}{hint}: ").strip()
+    return raw if raw else default
+
+
+def cmd_init() -> int:
+    if not sys.stdin.isatty():
+        print("Error: `dss-cli init` requires an interactive terminal.", file=sys.stderr)
+        return 2
+
+    print_banner()
+    print("Initial setup wizard. Press Enter to keep the value in brackets.\n")
+    cfg = load_effective_config()
+    path_keys = ("HARNESS_ROOT", "AGENT_ENV", "GH_APP_DIR", "PROJECTS_DIR")
+
+    for key, desc in CONFIG_KEYS:
+        print(dim(f"# {desc}"))
+        val = prompt_line(key, cfg.get(key, ""))
+        if key in path_keys:
+            val = expand_vars(val)
+        cfg[key] = val
+
+    if cfg["DEFAULT_RUNTIME"] not in ("docker", "native"):
+        print(yellow("Warning: DEFAULT_RUNTIME must be 'docker' or 'native'; defaulting to 'docker'."))
+        cfg["DEFAULT_RUNTIME"] = "docker"
+    if cfg["DEFAULT_MODE"] not in ("sec-mod", "claude-mod"):
+        print(yellow("Warning: DEFAULT_MODE must be 'sec-mod' or 'claude-mod'; defaulting to 'sec-mod'."))
+        cfg["DEFAULT_MODE"] = "sec-mod"
+
+    save_config_file(cfg)
+    print(green(f"\nSaved configuration to {CONFIG_FILE}"))
+
+    agent_env_path = Path(cfg["AGENT_ENV"])
+    existing = parse_env_file(agent_env_path)
+    ans = input(f"\nConfigure API keys in {agent_env_path}? [y/N]: ").strip().lower()
+    if ans in ("y", "yes"):
+        print("Hidden input (press Enter to leave existing value unchanged):")
+        updates: dict[str, str] = {}
+        for key, desc in SECRET_KEYS:
+            status = "already set" if existing.get(key) else "not set"
+            print(dim(f"# {desc} ({status})"))
+            val = getpass.getpass(f"  {key}: ").strip()
+            if val:
+                updates[key] = val
+        if updates:
+            update_secret_file(agent_env_path, updates)
+            print(green(f"Updated {len(updates)} key(s) in {agent_env_path} (chmod 600)."))
+        else:
+            print(dim("No keys were modified."))
+
+    run_doc = input("\nRun `dss-cli doctor` now? [Y/n]: ").strip().lower()
+    if run_doc in ("", "y", "yes"):
+        print()
+        return cmd_doctor(["--" + cfg["DEFAULT_RUNTIME"]])
+    return 0
+
+
+def cmd_config(args: list[str]) -> int:
+    cfg = load_effective_config()
+    if "--show" in args or not sys.stdin.isatty():
+        print_config_summary(cfg)
+        return 0
+
+    print_banner()
+    print_config_summary(cfg)
+    print()
+    ans = input("Edit configuration (run `init` wizard)? [y/N]: ").strip().lower()
+    if ans in ("y", "yes"):
+        return cmd_init()
+    return 0
+
+
+def cmd_doctor(args: list[str]) -> int:
+    runtime_flag = "--native" if "--native" in args else "--docker"
+    mode_flag = "--claude-mod" if ("--claude-mod" in args or "--claude" in args) else "--sec-mod"
+
+    print(bold(f"1/2 Preflight ({runtime_flag.lstrip('-')}, {mode_flag.lstrip('-')})"))
+    pre = subprocess.run([str(HARNESS_SH), runtime_flag, mode_flag, "--preflight"])
+    print()
+    print(bold(f"2/2 Sandbox / Environment Check ({runtime_flag.lstrip('-')})"))
+    chk = subprocess.run([str(HARNESS_SH), runtime_flag, "--check"])
+    if chk.returncode != 0:
+        return chk.returncode
+    return pre.returncode
+
+
+def cmd_pull() -> int:
+    res = subprocess.run([str(HARNESS_SH), "--pull"])
+    if res.returncode == 0:
+        UPDATE_CACHE_FILE.unlink(missing_ok=True)
+    return res.returncode
+
+
+def print_help() -> None:
+    print(
+        """Usage: dss-cli [command | options] [-- cli-arguments...]
+
+Commands:
+  init               Interactive setup wizard (workspace, registry image, hidden API key entry)
+  config [--show]    Show or edit current harness configuration and auth status
+  doctor [--native]  Run full preflight + sandbox/environment self-test
+  check-updates      Check if sandbox tools & nuclei-templates have newer upstream releases
+  update             Rebuild sandbox image with latest upstream packages (or pull registry image)
+  menu               Open interactive runtime & mode selector
+  pull               Pull prebuilt Docker images when HARNESS_IMAGE is configured
+
+Direct launch flags (forwarded to harness.sh):
+  --sec-mod          Multi-model mode: Gemini orchestrator + Claude/Gemini workers (default)
+  --claude-mod       Classic mode: direct Claude Code session (alias: --claude)
+  --docker           Isolated Docker sandbox (default, recommended)
+  --native           Local host CLI without Docker (cmd-guard + delegate active)
+  --no-update-check  Skip automatic 24h package freshness check on launch
+  --check            Run sandbox self-test only
+  --preflight        Run preflight check only
+  --version          Print default orchestrator version inside sandbox
+
+Without arguments: launches immediately using config.env defaults (or opens interactive setup if not initialized)."""
+    )
+
+
+def interactive_launch() -> int:
+    cfg = load_effective_config()
+    root = Path(cfg["HARNESS_ROOT"])
+    if not (root / "obsidian").is_dir() or not (root / "repos").is_dir():
+        print_banner()
+        print(yellow(f"Workspace not found: {root}"))
+        ans = input("Run the setup wizard (`init`)? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            return cmd_init()
+
+    print_banner()
+    agent_env = parse_env_file(Path(cfg["AGENT_ENV"]))
+    gem_ok = check_key_present("GEMINI_API_KEY", agent_env)
+    ant_ok = check_key_present("ANTHROPIC_API_KEY", agent_env)
+    oauth_docker = (REPO_DIR / "home" / ".claude" / ".credentials.json").is_file()
+    img_info = cfg["HARNESS_IMAGE"] if cfg["HARNESS_IMAGE"] else f"local build ({cfg['BASE_IMAGE']})"
+
+    print(f"  Workspace : {cfg['HARNESS_ROOT']}")
+    print(f"  Image     : {img_info}")
+    claude_status = "API" if ant_ok else ("OAuth" if oauth_docker else "not set")
+    print(
+        f"  Auth      : Gemini={green('API') if gem_ok else yellow('not set')} | "
+        f"Claude={green(claude_status) if claude_status != 'not set' else yellow('not set')}"
+    )
+
+    print()
+    print(bold("Select runtime:"))
+    print("  1) docker  [default, recommended]")
+    print(dim("     Isolated container: read_only FS, cap_drop ALL, egress-proxy allowlist,"))
+    print(dim("     read-only rules, 1-hour GitHub App token, and OS-level cmd-guard."))
+    print("  2) native  [no Docker]")
+    print(dim("     Local host gemini/claude CLIs. NO network/FS sandbox isolation,"))
+    print(dim("     cmd-guard and delegate remain active via PATH."))
+    rt_choice = input("\nRuntime [1/2, Enter=1]: ").strip().lower() or "1"
+    if rt_choice in ("1", "docker"):
+        runtime = "docker"
+    elif rt_choice in ("2", "native"):
+        runtime = "native"
+    else:
+        print(red(f"Error: invalid runtime selection '{rt_choice}'."), file=sys.stderr)
+        return 2
+
+    print()
+    print(bold("Select mode:"))
+    print("  1) sec-mod     [default]")
+    print(dim("     Multi-model: Gemini orchestrator (gemini-4-neon), code/review -> Claude (opus),"))
+    print(dim("     AppSec/PoC & security-review -> Gemini, enforced by cmd-guard."))
+    print("  2) claude-mod")
+    print(dim("     Classic: direct Claude Code (opus) session, matching the original harness."))
+    print("  3) doctor")
+    print(dim("     Full environment and sandbox check (preflight + check)."))
+    print("  4) init / config")
+    print(dim("     Inspect or update paths, registry image, and credentials."))
+    mode_choice = input("\nMode [1/2/3/4, Enter=1]: ").strip().lower() or "1"
+
+    if mode_choice in ("3", "doctor", "check"):
+        print()
+        return cmd_doctor([f"--{runtime}"])
+    if mode_choice in ("4", "init", "config"):
+        print()
+        return cmd_config([])
+    if mode_choice in ("1", "sec-mod"):
+        mode = "sec-mod"
+    elif mode_choice in ("2", "claude-mod", "claude"):
+        mode = "claude-mod"
+    else:
+        print(red(f"Error: invalid mode selection '{mode_choice}'."), file=sys.stderr)
+        return 2
+
+    maybe_prompt_updates(cfg, runtime)
+
+    print()
+    pre = subprocess.run([str(HARNESS_SH), f"--{runtime}", f"--{mode}", "--preflight"])
+    if pre.returncode != 0:
+        print()
+        print(yellow("Error: required preflight checks failed (see [MISS] above)."))
+        print(dim("Hint: run `dss-cli init` or see config.env.example / agent.env.example."))
+        cont = input("Continue anyway? [y/N]: ").strip().lower()
+        if cont not in ("y", "yes"):
+            return 1
+
+    print()
+    os.execv(str(HARNESS_SH), [str(HARNESS_SH), f"--{runtime}", f"--{mode}", "--skip-preflight"])
+    return 0
+
+
+def launch_with_defaults() -> int:
+    cfg = load_effective_config()
+    runtime = cfg.get("DEFAULT_RUNTIME", "docker")
+    mode = cfg.get("DEFAULT_MODE", "sec-mod")
+    maybe_prompt_updates(cfg, runtime)
+    pre = subprocess.run([str(HARNESS_SH), f"--{runtime}", f"--{mode}", "--preflight"])
+    if pre.returncode != 0:
+        if not sys.stdin.isatty():
+            return pre.returncode
+        print()
+        print(yellow("Error: required preflight checks failed (see [MISS] above)."))
+        print(dim("Hint: run `dss-cli init` or see config.env.example / agent.env.example."))
+        cont = input("Continue anyway? [y/N]: ").strip().lower()
+        if cont not in ("y", "yes"):
+            return 1
+    os.execv(str(HARNESS_SH), [str(HARNESS_SH), f"--{runtime}", f"--{mode}", "--skip-preflight"])
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if "--no-update-check" in argv:
+        os.environ["HARNESS_SKIP_UPDATE_CHECK"] = "1"
+        argv = [a for a in argv if a != "--no-update-check"]
+
+    if not argv:
+        if CONFIG_FILE.is_file():
+            return launch_with_defaults()
+        if sys.stdin.isatty():
+            return interactive_launch()
+        os.execv(str(HARNESS_SH), [str(HARNESS_SH)])
+
+    cmd = argv[0]
+    rest = argv[1:]
+
+    if cmd in ("-h", "--help", "help"):
+        print_help()
+        return 0
+    if cmd == "init":
+        return cmd_init()
+    if cmd == "config":
+        return cmd_config(rest)
+    if cmd == "doctor":
+        return cmd_doctor(rest)
+    if cmd == "check-updates":
+        return cmd_check_updates()
+    if cmd == "update":
+        return cmd_update()
+    if cmd == "menu":
+        return interactive_launch()
+    if cmd == "pull":
+        return cmd_pull()
+
+    os.execv(str(HARNESS_SH), [str(HARNESS_SH), *argv])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\nCancelled by user.", file=sys.stderr)
+        sys.exit(130)

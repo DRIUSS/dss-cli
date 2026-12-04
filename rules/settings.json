@@ -1,0 +1,69 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(~/break-glass/**)",
+      "Edit(~/break-glass/**)",
+      "Bash(git push * main)",
+      "Bash(git push * main *)",
+      "Bash(git push * master)",
+      "Bash(git push * master *)",
+      "Bash(git push *:main*)",
+      "Bash(git push *:master*)",
+      "Bash(git push *--force*)",
+      "Bash(git push * -f*)",
+      "Bash(tofu apply*)",
+      "Bash(tofu destroy*)",
+      "Bash(terraform apply*)",
+      "Bash(terraform destroy*)",
+      "Bash(terragrunt apply*)",
+      "Bash(terragrunt destroy*)",
+      "Bash(terragrunt run-all apply*)",
+      "Bash(helm upgrade*)",
+      "Bash(helm install*)",
+      "Bash(helm uninstall*)",
+      "Bash(kubectl apply*)",
+      "Bash(kubectl delete*)",
+      "Bash(gh workflow run*)",
+      "RemoteTrigger",
+      "CronCreate",
+      "mcp__claude_ai_Gmail",
+      "mcp__claude_ai_Google_Drive",
+      "mcp__claude_ai_Google_Calendar",
+      "mcp__claude_ai_Google_Docs",
+      "mcp__claude_ai_Google_Sheets",
+      "mcp__claude_ai_Meetings",
+      "Bash(*~/break-glass*)",
+      "Bash(*$HOME/break-glass*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh pr review*--approve*)",
+      "Bash(gh api *pulls/*/merge*)",
+      "Bash(gh api *enablePullRequestAutoMerge*)",
+      "Bash(gh api *mergePullRequest*)"
+    ],
+    "ask": [
+      "Read(~/.vault/**)",
+      "Bash(*.vault*)",
+      "Bash(git push*)"
+    ],
+    "allow": [
+      "Bash",
+      "Read",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "Glob",
+      "Grep",
+      "WebFetch",
+      "WebSearch"
+    ]
+  },
+  "disableClaudeAiConnectors": true,
+  "disableRemoteControl": true,
+  "syncClaudeAiSkills": false,
+  "syncClaudeAiPlugins": false,
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  }
+}

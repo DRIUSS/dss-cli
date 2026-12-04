@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Delegate a scoped task to a worker model (Claude or Gemini) in a clean context."""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+ROLES = {
+    "executor": {
+        "backend": "claude",
+        "default_model": os.environ.get("HARNESS_EXECUTOR_MODEL", "opus"),
+        "disallowed_tools": [],
+    },
+    "reviewer": {
+        "backend": "claude",
+        "default_model": os.environ.get("HARNESS_REVIEWER_MODEL", "opus"),
+        "disallowed_tools": ["Edit", "Write", "NotebookEdit"],
+    },
+    "poc-tester": {
+        "backend": "gemini",
+        "default_model": os.environ.get("HARNESS_POC_MODEL", "gemini-4-neon"),
+        "disallowed_tools": [],
+    },
+    "security-reviewer": {
+        "backend": "gemini",
+        "default_model": os.environ.get("HARNESS_SECURITY_REVIEWER_MODEL", "gemini-4-neon"),
+        "disallowed_tools": [],
+    },
+}
+
+FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="delegate",
+        description="Run a harness worker role (Claude or Gemini) in a clean context.",
+    )
+    parser.add_argument(
+        "--role",
+        required=True,
+        choices=sorted(ROLES.keys()),
+        help="Worker role to invoke.",
+    )
+    parser.add_argument(
+        "--workdir",
+        default=".",
+        help="Working directory for the worker process (default: current directory).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Override default model from the role matrix.",
+    )
+    brief_group = parser.add_mutually_exclusive_group(required=True)
+    brief_group.add_argument(
+        "--brief",
+        help="Inline task brief string.",
+    )
+    brief_group.add_argument(
+        "--brief-file",
+        help="Path to file containing the task brief (use '-' to read from stdin).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=600,
+        help="Timeout in seconds for the worker subprocess (default: 600).",
+    )
+    return parser.parse_args()
+
+
+def load_brief(args: argparse.Namespace) -> str:
+    if args.brief is not None:
+        return args.brief
+    if args.brief_file == "-":
+        return sys.stdin.read()
+    try:
+        with open(args.brief_file, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as exc:
+        print(f"delegate: cannot read brief file '{args.brief_file}': {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def strip_frontmatter(text: str) -> str:
+    return FRONTMATTER_RE.sub("", text, count=1).strip()
+
+
+def load_role_prompt(role: str) -> str:
+    rules_dir = os.environ.get("HARNESS_RULES_DIR", "/harness/rules")
+    role_file = os.path.join(rules_dir, "agents", f"{role}.md")
+    try:
+        with open(role_file, "r", encoding="utf-8") as fh:
+            return strip_frontmatter(fh.read())
+    except OSError as exc:
+        print(f"delegate: cannot read role prompt '{role_file}': {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def build_invocation(role: str, model: str, role_prompt: str, brief: str) -> tuple[list[str], str]:
+    """Return (argv, stdin_payload). Passing prompts via stdin avoids flag parsing issues and ARG_MAX."""
+    cfg = ROLES[role]
+    backend = cfg["backend"]
+
+    if backend == "claude":
+        cmd = [
+            "claude",
+            "-p",
+            "--model",
+            model,
+            f"--append-system-prompt={role_prompt}",
+            "--output-format",
+            "text",
+        ]
+        if cfg["disallowed_tools"]:
+            cmd.extend(["--disallowedTools", ",".join(cfg["disallowed_tools"])])
+        settings_path = os.environ.get("HARNESS_CLAUDE_SETTINGS")
+        if settings_path and os.path.isfile(settings_path):
+            cmd.extend(["--settings", settings_path])
+        return cmd, brief
+
+    if backend == "gemini":
+        combined_prompt = f"{role_prompt}\n\n---\n\n{brief}"
+        cmd = [
+            "gemini",
+            "--model",
+            model,
+            "--yolo",
+            "--skip-trust",
+            "--output-format",
+            "text",
+            "-p",
+            "",
+        ]
+        return cmd, combined_prompt
+
+    print(f"delegate: unknown backend '{backend}' for role '{role}'", file=sys.stderr)
+    sys.exit(2)
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.timeout <= 0:
+        print("delegate: --timeout must be a positive integer", file=sys.stderr)
+        return 2
+
+    workdir = os.path.abspath(args.workdir)
+    if not os.path.isdir(workdir):
+        print(f"delegate: workdir does not exist or is not a directory: {workdir}", file=sys.stderr)
+        return 2
+
+    brief = load_brief(args).strip()
+    if not brief:
+        print("delegate: brief is empty", file=sys.stderr)
+        return 2
+
+    role_prompt = load_role_prompt(args.role)
+    model = args.model or ROLES[args.role]["default_model"]
+    cmd, stdin_payload = build_invocation(args.role, model, role_prompt, brief)
+
+    try:
+        proc = subprocess.run(cmd, input=stdin_payload, text=True, cwd=workdir, timeout=args.timeout)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        print(
+            f"delegate: role '{args.role}' ({ROLES[args.role]['backend']}, model={model}) "
+            f"timed out after {args.timeout}s",
+            file=sys.stderr,
+        )
+        return 124
+    except FileNotFoundError as exc:
+        print(f"delegate: backend executable not found: {exc.filename}", file=sys.stderr)
+        return 127
+
+
+if __name__ == "__main__":
+    sys.exit(main())

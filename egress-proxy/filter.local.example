@@ -1,0 +1,7 @@
+# Optional local allowlist overlay (copy to egress-proxy/filter.local; gitignored).
+# Merged with egress-proxy/filter on every launch without rebuilding the proxy image.
+# One POSIX extended regex per line, matched against the CONNECT hostname.
+#
+# Examples:
+# ^staging\.example\.internal$
+# ^tracker\.example\.com$

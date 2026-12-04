@@ -1,0 +1,14 @@
+# Allowed hosts (POSIX extended regex, matched against the CONNECT hostname). Everything else is denied.
+# A blocked host shows up in `docker compose logs egress-proxy`.
+# Put private, corporate, or staging domains in gitignored `egress-proxy/filter.local`.
+#
+# Claude: API and OAuth login
+(^|\.)anthropic\.com$
+(^|\.)claude\.ai$
+(^|\.)claude\.com$
+# Gemini: Google Generative Language API
+^generativelanguage\.googleapis\.com$
+# GitHub: git over https, API, raw content
+^github\.com$
+^api\.github\.com$
+(^|\.)githubusercontent\.com$
