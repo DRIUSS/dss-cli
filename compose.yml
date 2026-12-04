@@ -3,7 +3,7 @@
 #
 # Work (the tree at ${ROOT}):
 #   root                   read-only   — archive and pointer files
-#   obsidian, repos, data  read-write
+#   repos, data (and obsidian if present)  read-write
 # Rules (this repo), all read-only, placed where Gemini CLI and Claude Code read them automatically:
 #   .run/GEMINI.md         → /home/claude/.gemini/GEMINI.md           contract + multi-model orchestrator
 #   .run/CLAUDE.md         → /home/claude/.claude/CLAUDE.md           contract + Claude orchestrator
@@ -37,7 +37,6 @@ services:
     working_dir: "${ROOT}"
     volumes:
       - "${ROOT}:${ROOT}:ro"
-      - "${ROOT}/obsidian:${ROOT}/obsidian"
       - "${ROOT}/repos:${ROOT}/repos"
       - "${ROOT}/data:${ROOT}/data"
       - "${AGENT_HOME}:/home/claude"

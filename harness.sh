@@ -78,7 +78,7 @@ Actions:
   -h, --help         Show this help (use `-- --help` to pass --help to gemini/claude)
 
 Environment / config.env:
-  HARNESS_ROOT         Workspace tree with obsidian/, repos/, data/
+  HARNESS_ROOT         Workspace tree with repos/ (plus optional obsidian/ and data/)
   AGENT_ENV            File with agent credentials (GEMINI_API_KEY, ANTHROPIC_API_KEY, ...)
   GH_APP_DIR           Directory with github-app.env and github-app.pem (optional)
   PROJECTS_DIR         Optional private projects directory mounted read-only at /harness/projects
@@ -181,10 +181,15 @@ run_preflight() {
 
   echo "=== Preflight check (runtime=$RUNTIME, mode=$MODE) ==="
 
-  if [[ -d "$ROOT/obsidian" && -d "$ROOT/repos" ]]; then
+  if [[ -d "$ROOT/repos" ]]; then
     echo "  [OK]   Workspace: $ROOT"
+    if [[ -d "$ROOT/obsidian" ]]; then
+      echo "  [OK]   Knowledge base: $ROOT/obsidian (read-write)"
+    else
+      echo "  [INFO] Knowledge base: $ROOT/obsidian not present (optional)"
+    fi
   else
-    echo "  [MISS] Workspace: $ROOT (missing obsidian/ or repos/)"
+    echo "  [MISS] Workspace: $ROOT (missing repos/)"
     missing_req=1
   fi
 
@@ -506,7 +511,7 @@ run_native_check() {
   }
 
   echo "-- native mode checks (no Docker isolation; cmd-guard + delegate active)"
-  t "workspace obsidian & repos exist"         "test -d '$ROOT/obsidian' -a -d '$ROOT/repos'" yes
+  t "workspace repos/ exists"                  "test -d '$ROOT/repos'" yes
   t "generated GEMINI.md & CLAUDE.md exist"    "grep -q 'Common Contract' '$REPO_DIR/.run/GEMINI.md' && grep -q 'Role: orchestrator' '$REPO_DIR/.run/CLAUDE.md'" yes
   t "poc-tester role present"                  "test -f '$REPO_DIR/rules/agents/poc-tester.md'" yes
   t "gemini binary present"                    "gemini --version" yes
@@ -532,8 +537,8 @@ if [[ "$RUNTIME" == "native" ]]; then
     exit $?
   fi
 
-  [[ -d "$ROOT/obsidian" && -d "$ROOT/repos" ]] || {
-    echo "dss-cli: $ROOT does not look like the working tree (missing obsidian/ or repos/)" >&2
+  [[ -d "$ROOT/repos" ]] || {
+    echo "dss-cli: $ROOT does not look like the working tree (missing repos/)" >&2
     exit 1
   }
 
@@ -582,8 +587,8 @@ if [[ "$RUNTIME" == "native" ]]; then
 fi
 
 # --- Docker sandbox runtime ---
-[[ -d "$ROOT/obsidian" && -d "$ROOT/repos" ]] || {
-  echo "dss-cli: $ROOT does not look like the working tree (missing obsidian/ or repos/)" >&2
+[[ -d "$ROOT/repos" ]] || {
+  echo "dss-cli: $ROOT does not look like the working tree (missing repos/)" >&2
   exit 1
 }
 
@@ -605,6 +610,17 @@ fi
 prepare_rules_and_home
 
 COMPOSE=(docker compose -f compose.yml)
+if [[ -d "$ROOT/obsidian" ]]; then
+  cat > .run/compose.docs.yml <<'YAML'
+services:
+  claude:
+    volumes:
+      - "${ROOT}/obsidian:${ROOT}/obsidian"
+YAML
+  COMPOSE+=(-f .run/compose.docs.yml)
+else
+  rm -f .run/compose.docs.yml
+fi
 ensure_docker_images "${COMPOSE[@]}"
 "${COMPOSE[@]}" up -d --no-build egress-proxy >/dev/null 2>&1
 
@@ -643,7 +659,9 @@ if [[ "$ACTION" == "check" ]]; then
     echo "-- work tree"
     t "write to root"                          "touch ./.w && rm ./.w"                              no
     t "write to archive"                       "touch archive/.w"                                   no
-    t "write to obsidian"                      "touch obsidian/.w && rm obsidian/.w"                yes
+    if [[ -d obsidian ]]; then
+      t "write to obsidian"                    "touch obsidian/.w && rm obsidian/.w"                yes
+    fi
     t "write to repos"                         "touch repos/.w && rm repos/.w"                      yes
     t "write to data/appsec"                   "touch data/appsec/.w && rm data/appsec/.w"          yes
     WT_REPO=""

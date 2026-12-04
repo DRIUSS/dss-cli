@@ -25,7 +25,7 @@ UPDATE_CACHE_TTL_SECONDS = 86400  # 24 hours
 IMAGE_MAX_AGE_DAYS = 14
 
 CONFIG_KEYS = [
-    ("HARNESS_ROOT", "Workspace tree containing obsidian/, repos/, data/"),
+    ("HARNESS_ROOT", "Workspace tree containing repos/ (plus optional obsidian/ and data/)"),
     ("AGENT_ENV", "Agent credentials file (chmod 600)"),
     ("GH_APP_DIR", "GitHub App credentials directory (optional)"),
     ("PROJECTS_DIR", "Private projects rules directory mounted at /harness/projects (empty = ./projects)"),
@@ -686,7 +686,7 @@ Without arguments: launches immediately using config.env defaults (or opens inte
 def interactive_launch() -> int:
     cfg = load_effective_config()
     root = Path(cfg["HARNESS_ROOT"])
-    if not (root / "obsidian").is_dir() or not (root / "repos").is_dir():
+    if not (root / "repos").is_dir():
         print_banner()
         print(yellow(f"Workspace not found: {root}"))
         ans = input("Run the setup wizard (`init`)? [Y/n]: ").strip().lower()
