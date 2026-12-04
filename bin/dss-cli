@@ -132,7 +132,7 @@ def default_config() -> dict[str, str]:
         "PROJECTS_DIR": "",
         "HARNESS_IMAGE": "",
         "HARNESS_PROXY_IMAGE": "",
-        "BASE_IMAGE": "claude-code:secure",
+        "BASE_IMAGE": "dss-cli-base:latest",
         "AGENT_NAME": "dss-sec-bot[bot]",
         "AGENT_EMAIL": "dss-sec-bot@users.noreply.github.com",
         "GEMINI_MODEL": "gemini-4-neon",

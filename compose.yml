@@ -30,7 +30,7 @@ services:
     build:
       context: ./image
       args:
-        BASE_IMAGE: "${BASE_IMAGE:-claude-code:secure}"
+        BASE_IMAGE: "${BASE_IMAGE:-dss-cli-base:latest}"
     image: "${HARNESS_IMAGE:-dss-cli}"
     depends_on: [egress-proxy]
     user: "${HUID}:${HGID}"

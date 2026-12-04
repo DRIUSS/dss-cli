@@ -83,6 +83,15 @@ python3 -m unittest discover -s tests -v
 - `docs/architecture.md` — multi-model architecture, `delegate`, `cmd-guard`, egress allowlisting, and update tracking.
 - `rules/AGENTS.md`, `rules/orchestrator.md`, `rules/agents/*.md` — agent contracts and role prompts.
 
+## Base Image & Standalone Build
+
+By default, `dss-cli` uses `BASE_IMAGE=dss-cli-base:latest` and automatically builds it from `image/Dockerfile.base` (Debian 12 + Node 22 + Claude Code + OpenTofu/Terraform/Terragrunt/kubectl/Helm/Trivy/Semgrep/Gitleaks/Checkov) on first run. If you maintain your own base image, set `BASE_IMAGE` in `config.env`.
+
+## Authorized Use & Distribution Notice
+
+- **Authorized testing only:** Security and AppSec tools bundled by the Dockerfile (`nuclei`, `nmap`, `sqlmap`, `dalfox`, `ffuf`, `katana`, `lynis`, etc.) must be used strictly against your own repositories, local test harnesses, or explicitly authorized targets. You are solely responsible for compliance with applicable laws and engagement rules.
+- **Third-party licenses & image redistribution:** This repository's scripts, rules, and Dockerfiles are licensed under the MIT License (`LICENSE`). Do **not** publish prebuilt container images to public registries: built images contain proprietary third-party software (Claude Code CLI) and GPL/copyleft security tools (`nmap`, `lynis`, `sqlmap`, `ansible-core`). Build images locally or host them only in private registries in accordance with each vendor's license and Terms of Service.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

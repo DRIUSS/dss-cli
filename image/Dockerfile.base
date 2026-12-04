@@ -1,0 +1,60 @@
+# Standalone base image for dss-cli (Debian 12 + Node 22 + Claude Code + IaC/K8s/SAST tools).
+# Built automatically when BASE_IMAGE=dss-cli-base:latest is not present locally:
+#   docker build -t dss-cli-base:latest -f image/Dockerfile.base image/
+FROM node:22-bookworm-slim
+USER root
+
+ARG TOFU_VERSION=1.13.11
+ARG TERRAFORM_VERSION=1.10.5
+ARG TERRAGRUNT_VERSION=1.2.4
+ARG KUBECTL_VERSION=1.32.0
+ARG HELM_VERSION=3.17.2
+ARG YQ_VERSION=4.54.3
+ARG TRIVY_VERSION=0.77.0
+ARG GITLEAKS_VERSION=8.30.1
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bash ca-certificates curl git gnupg jq less procps ripgrep unzip \
+      python3 python3-pip python3-venv build-essential; \
+    rm -rf /var/lib/apt/lists/*
+
+# Claude Code CLI
+RUN set -eux; \
+    npm install -g @anthropic-ai/claude-code; \
+    npm cache clean --force; \
+    claude --version
+
+# IaC & Kubernetes CLIs
+RUN set -eux; \
+    curl -fsSL "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.tar.gz" -o /tmp/tofu.tgz; \
+    tar -xzf /tmp/tofu.tgz -C /tmp tofu; install -m 0755 /tmp/tofu /usr/local/bin/tofu; rm -f /tmp/tofu /tmp/tofu.tgz; \
+    curl -fsSL "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip" -o /tmp/tf.zip; \
+    unzip -qo /tmp/tf.zip -d /tmp; install -m 0755 /tmp/terraform /usr/local/bin/terraform; rm -f /tmp/terraform /tmp/tf.zip; \
+    curl -fsSL "https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION}/terragrunt_linux_amd64" -o /usr/local/bin/terragrunt; \
+    chmod 0755 /usr/local/bin/terragrunt; \
+    curl -fsSL "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl" -o /usr/local/bin/kubectl; \
+    chmod 0755 /usr/local/bin/kubectl; \
+    curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tgz; \
+    tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm; install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm; rm -rf /tmp/linux-amd64 /tmp/helm.tgz; \
+    curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" -o /usr/local/bin/yq; \
+    chmod 0755 /usr/local/bin/yq; \
+    tofu version && terraform version && terragrunt --version && kubectl version --client && helm version && yq --version
+
+# Security scanners (trivy, gitleaks, semgrep, checkov)
+RUN set -eux; \
+    curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tgz; \
+    tar -xzf /tmp/trivy.tgz -C /tmp trivy; install -m 0755 /tmp/trivy /usr/local/bin/trivy; rm -f /tmp/trivy /tmp/trivy.tgz; \
+    curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tgz; \
+    tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks; install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks; rm -f /tmp/gitleaks /tmp/gitleaks.tgz; \
+    python3 -m venv /opt/venv-scanners; \
+    /opt/venv-scanners/bin/pip install --no-cache-dir semgrep checkov; \
+    ln -sf /opt/venv-scanners/bin/semgrep /usr/local/bin/semgrep; \
+    ln -sf /opt/venv-scanners/bin/checkov /usr/local/bin/checkov; \
+    trivy --version && gitleaks version && semgrep --version && checkov --version
+
+# Non-root user home and managed-settings mount point
+RUN set -eux; \
+    mkdir -p /home/claude /etc/claude-code; \
+    chmod 0755 /home/claude /etc/claude-code

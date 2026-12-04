@@ -47,7 +47,7 @@ export AGENT_HOME="$REPO_DIR/home"
 export PROJECTS_DIR="${PROJECTS_DIR:-$REPO_DIR/projects}"
 export HARNESS_IMAGE="${HARNESS_IMAGE:-}"
 export HARNESS_PROXY_IMAGE="${HARNESS_PROXY_IMAGE:-}"
-export BASE_IMAGE="${BASE_IMAGE:-claude-code:secure}"
+export BASE_IMAGE="${BASE_IMAGE:-dss-cli-base:latest}"
 export AGENT_NAME="${AGENT_NAME:-dss-sec-bot[bot]}"
 export AGENT_EMAIL="${AGENT_EMAIL:-dss-sec-bot@users.noreply.github.com}"
 export HUID="$(id -u)" HGID="$(id -g)"
@@ -84,7 +84,7 @@ Environment / config.env:
   PROJECTS_DIR         Optional private projects directory mounted read-only at /harness/projects
   HARNESS_IMAGE        Optional prebuilt sandbox image from registry (empty = build locally)
   HARNESS_PROXY_IMAGE  Optional prebuilt egress-proxy image from registry (empty = build locally)
-  BASE_IMAGE           Docker base image when building locally (default: claude-code:secure)
+  BASE_IMAGE           Docker base image when building locally (default: dss-cli-base:latest)
   GEMINI_MODEL         Default Gemini model (default: gemini-4-neon)
   CLAUDE_MODEL         Default Claude model (default: opus)
 USAGE
@@ -468,6 +468,10 @@ ensure_docker_images() {
     fi
   else
     if ! docker image inspect "dss-cli:latest" >/dev/null 2>&1; then
+      if [[ "$BASE_IMAGE" == "dss-cli-base:latest" ]] && ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+        echo "dss-cli: building standalone base image $BASE_IMAGE from image/Dockerfile.base ..." >&2
+        docker build -t "$BASE_IMAGE" -f "$REPO_DIR/image/Dockerfile.base" "$REPO_DIR/image"
+      fi
       to_build+=(claude)
     fi
   fi

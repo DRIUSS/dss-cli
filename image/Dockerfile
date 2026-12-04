@@ -1,6 +1,6 @@
 # Agent image: base image (claude, tofu, terragrunt, kubectl, helm, trivy, semgrep, gitleaks, checkov, node/npm)
 # plus Gemini CLI, AppSec/PoC toolset, delegate bridge, OS-level cmd-guard and harness tools.
-ARG BASE_IMAGE=claude-code:secure
+ARG BASE_IMAGE=dss-cli-base:latest
 FROM ${BASE_IMAGE}
 USER root
 
