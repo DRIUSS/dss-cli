@@ -204,10 +204,15 @@ class TestCmdGuardAndGhWrapper(unittest.TestCase):
         mod = load_module("delegate_mod_agy", DELEGATE_PATH)
         os.environ["HARNESS_BACKEND"] = "agy"
         matrix = mod.get_roles_matrix()
-        self.assertEqual(matrix["executor"]["backend"], "agy")
+        # Claude remains executor and reviewer (Claude Code Opus)
+        self.assertEqual(matrix["executor"]["backend"], "claude")
+        self.assertEqual(matrix["reviewer"]["backend"], "claude")
+        self.assertEqual(matrix["executor"]["default_model"], "opus")
+        self.assertEqual(matrix["reviewer"]["disallowed_tools"], ["Edit", "Write", "NotebookEdit"])
+        # agy replaces the Gemini API for poc-tester and security-reviewer
         self.assertEqual(matrix["poc-tester"]["backend"], "agy")
-        self.assertIn("claude", matrix["executor"]["default_model"])
-        self.assertIn("gemini", matrix["poc-tester"]["default_model"])
+        self.assertEqual(matrix["security-reviewer"]["backend"], "agy")
+        self.assertEqual(matrix["poc-tester"]["default_model"], "gemini-4-neon-medium")
         os.environ.pop("HARNESS_BACKEND", None)
 
     def test_agy_bridge_socket_protocol(self):
