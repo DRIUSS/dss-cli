@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ CONFIG_KEYS = [
     ("HARNESS_ROOT", "Workspace tree containing repos/ (plus optional obsidian/ and data/)"),
     ("AGENT_ENV", "Agent credentials file (chmod 600)"),
     ("GH_APP_DIR", "GitHub App credentials directory (optional)"),
+    ("HARNESS_BACKEND", "Worker backend: standard (Claude Code + Gemini API) or agy (Antigravity Google AI Ultra)"),
     ("PROJECTS_DIR", "Private projects rules directory mounted at /harness/projects (empty = ./projects)"),
     ("HARNESS_IMAGE", "Prebuilt sandbox Docker image from registry (empty = local build)"),
     ("HARNESS_PROXY_IMAGE", "Prebuilt egress-proxy Docker image from registry (empty = local build)"),
@@ -129,6 +131,7 @@ def default_config() -> dict[str, str]:
         "HARNESS_ROOT": os.path.join(home, "workspace"),
         "AGENT_ENV": os.path.join(home, ".config", "dss-cli", "agent.env"),
         "GH_APP_DIR": os.path.join(home, ".config", "dss-cli"),
+        "HARNESS_BACKEND": "standard",
         "PROJECTS_DIR": "",
         "HARNESS_IMAGE": "",
         "HARNESS_PROXY_IMAGE": "",
@@ -550,7 +553,14 @@ def print_config_summary(cfg: dict[str, str]) -> None:
     print(bold("Auth & integrations status (names only, no secret values):"))
     gem_ok = check_key_present("GEMINI_API_KEY", agent_env)
     ant_ok = check_key_present("ANTHROPIC_API_KEY", agent_env)
-    print(f"  GEMINI_API_KEY     : {green('set') if gem_ok else yellow('not set')}")
+    backend = cfg.get("HARNESS_BACKEND", "standard")
+    if backend == "agy":
+        agy_installed = shutil.which("agy") is not None
+        print(f"  HARNESS_BACKEND    : {green('agy')} (Google AI Ultra subscription, 0 token billing)")
+        print(f"  Host agy CLI       : {green('present') if agy_installed else red('not found in PATH')}")
+    else:
+        print(f"  HARNESS_BACKEND    : {cyan('standard')} (Claude Code + Gemini API)")
+    print(f"  GEMINI_API_KEY     : {green('set') if gem_ok else (dim('not needed (agy active)') if backend == 'agy' else yellow('not set'))}")
     print(f"  ANTHROPIC_API_KEY  : {green('set') if ant_ok else dim('not set')}")
     print(
         f"  Claude OAuth       : docker={green('present') if oauth_docker else dim('absent')}, "
@@ -670,6 +680,8 @@ Commands:
   pull               Pull prebuilt Docker images when HARNESS_IMAGE is configured
 
 Direct launch flags (forwarded to harness.sh):
+  --agy              Use Antigravity (agy) backend with Google AI Ultra subscription
+  --backend <name>   Worker backend: standard (default) or agy
   --sec-mod          Multi-model mode: Gemini orchestrator + Claude/Gemini workers (default)
   --claude-mod       Classic mode: direct Claude Code session (alias: --claude)
   --docker           Isolated Docker sandbox (default, recommended)
@@ -789,6 +801,19 @@ def launch_with_defaults() -> int:
 
 
 def main(argv: list[str]) -> int:
+    if "--agy" in argv:
+        os.environ["HARNESS_BACKEND"] = "agy"
+        argv = [a for a in argv if a != "--agy"]
+    for i, a in enumerate(list(argv)):
+        if a.startswith("--backend="):
+            os.environ["HARNESS_BACKEND"] = a.split("=", 1)[1]
+            argv.remove(a)
+            break
+        if a == "--backend" and i + 1 < len(argv):
+            os.environ["HARNESS_BACKEND"] = argv[i + 1]
+            argv = argv[:i] + argv[i+2:]
+            break
+
     if "--no-update-check" in argv:
         os.environ["HARNESS_SKIP_UPDATE_CHECK"] = "1"
         argv = [a for a in argv if a != "--no-update-check"]

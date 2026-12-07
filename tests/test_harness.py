@@ -200,5 +200,52 @@ class TestCmdGuardAndGhWrapper(unittest.TestCase):
                 self.assertIn("REAL:", res.stdout)
 
 
+    def test_agy_roles_matrix(self):
+        mod = load_module("delegate_mod_agy", DELEGATE_PATH)
+        os.environ["HARNESS_BACKEND"] = "agy"
+        matrix = mod.get_roles_matrix()
+        self.assertEqual(matrix["executor"]["backend"], "agy")
+        self.assertEqual(matrix["poc-tester"]["backend"], "agy")
+        self.assertIn("claude", matrix["executor"]["default_model"])
+        self.assertIn("gemini", matrix["poc-tester"]["default_model"])
+        os.environ.pop("HARNESS_BACKEND", None)
+
+    def test_agy_bridge_socket_protocol(self):
+        import json, socket, threading
+        bridge_path = REPO_DIR / "bin" / "agy-bridge.py"
+        bridge_mod = load_module("agy_bridge_mod", bridge_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "test_bridge.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(sock_path))
+            server.listen(1)
+
+            def serve():
+                conn, _ = server.accept()
+                raw = conn.recv(4096)
+                req = json.loads(raw.decode("utf-8"))
+                resp = {"stdout": f"MOCKED_{req['model']}", "stderr": "", "rc": 0}
+                conn.sendall(json.dumps(resp).encode("utf-8"))
+                conn.close()
+                server.close()
+
+            t = threading.Thread(target=serve)
+            t.start()
+
+            del_mod = load_module("del_bridge_test", DELEGATE_PATH)
+            import io, sys
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = buf
+            try:
+                rc = del_mod.execute_via_agy_socket(str(sock_path), "test prompt", "mock-model", "/tmp", 10)
+            finally:
+                sys.stdout = old_stdout
+            t.join()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "MOCKED_mock-model")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Delegate a scoped task to a worker model (Claude or Gemini) in a clean context."""
+"""Delegate a scoped task to a worker model (Claude, Gemini, or Antigravity agy) in a clean context."""
 
 import argparse
+import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 
-ROLES = {
+ROLES_STANDARD = {
     "executor": {
         "backend": "claude",
         "default_model": os.environ.get("HARNESS_EXECUTOR_MODEL", "opus"),
@@ -30,18 +33,49 @@ ROLES = {
     },
 }
 
+ROLES_AGY = {
+    "executor": {
+        "backend": "agy",
+        "default_model": os.environ.get("HARNESS_EXECUTOR_MODEL", "claude-opus-5-5-medium"),
+        "disallowed_tools": [],
+    },
+    "reviewer": {
+        "backend": "agy",
+        "default_model": os.environ.get("HARNESS_REVIEWER_MODEL", "claude-opus-5-5-medium"),
+        "disallowed_tools": [],
+    },
+    "poc-tester": {
+        "backend": "agy",
+        "default_model": os.environ.get("HARNESS_POC_MODEL", "gemini-4-neon-medium"),
+        "disallowed_tools": [],
+    },
+    "security-reviewer": {
+        "backend": "agy",
+        "default_model": os.environ.get("HARNESS_SECURITY_REVIEWER_MODEL", "gemini-4-neon-medium"),
+        "disallowed_tools": [],
+    },
+}
+
 FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+
+
+def get_roles_matrix() -> dict:
+    backend_pref = os.environ.get("HARNESS_BACKEND", "").strip().lower()
+    if backend_pref == "agy":
+        return ROLES_AGY
+    return ROLES_STANDARD
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="delegate",
-        description="Run a harness worker role (Claude or Gemini) in a clean context.",
+        description="Run a harness worker role in a clean context (Claude, Gemini, or agy).",
     )
+    roles = sorted(ROLES_STANDARD.keys())
     parser.add_argument(
         "--role",
         required=True,
-        choices=sorted(ROLES.keys()),
+        choices=roles,
         help="Worker role to invoke.",
     )
     parser.add_argument(
@@ -100,9 +134,78 @@ def load_role_prompt(role: str) -> str:
         sys.exit(2)
 
 
-def build_invocation(role: str, model: str, role_prompt: str, brief: str) -> tuple[list[str], str]:
+def find_agy_socket() -> str | None:
+    candidates = [
+        os.environ.get("AGY_SOCKET"),
+        "/run/harness/agy.sock",
+        os.path.join(os.environ.get("HARNESS_ROOT", ""), ".run", "agy.sock"),
+        os.path.abspath(".run/agy.sock"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def execute_via_agy_socket(
+    sock_path: str,
+    prompt: str,
+    model: str,
+    workdir: str,
+    timeout: int,
+) -> int:
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(timeout + 15)
+        client.connect(sock_path)
+        payload = json.dumps({
+            "prompt": prompt,
+            "model": model,
+            "workdir": workdir,
+            "timeout": timeout,
+        }).encode("utf-8")
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
+
+        raw = b""
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+        client.close()
+
+        if not raw:
+            print("delegate: agy bridge returned empty response", file=sys.stderr)
+            return 1
+
+        resp = json.loads(raw.decode("utf-8"))
+        if resp.get("stdout"):
+            sys.stdout.write(resp["stdout"])
+            sys.stdout.flush()
+        if resp.get("stderr"):
+            sys.stderr.write(resp["stderr"])
+            sys.stderr.flush()
+        return int(resp.get("rc", 0))
+    except (socket.timeout, TimeoutError):
+        print(f"delegate: agy bridge timed out after {timeout}s", file=sys.stderr)
+        return 124
+    except OSError as exc:
+        print(f"delegate: agy socket communication failed ({sock_path}): {exc}", file=sys.stderr)
+        return 1
+
+
+def build_invocation(
+    role: str,
+    model: str,
+    role_prompt: str,
+    brief: str,
+    matrix: dict | None = None,
+) -> tuple[list[str], str]:
+    if matrix is None:
+        matrix = get_roles_matrix()
     """Return (argv, stdin_payload). Passing prompts via stdin avoids flag parsing issues and ARG_MAX."""
-    cfg = ROLES[role]
+    cfg = matrix[role]
     backend = cfg["backend"]
 
     if backend == "claude":
@@ -137,6 +240,19 @@ def build_invocation(role: str, model: str, role_prompt: str, brief: str) -> tup
         ]
         return cmd, combined_prompt
 
+    if backend == "agy":
+        combined_prompt = f"{role_prompt}\n\n---\n\n{brief}"
+        cmd = [
+            "agy",
+            "-p",
+            combined_prompt,
+            "--model",
+            model,
+            "--output-format",
+            "text",
+        ]
+        return cmd, ""
+
     print(f"delegate: unknown backend '{backend}' for role '{role}'", file=sys.stderr)
     sys.exit(2)
 
@@ -159,15 +275,42 @@ def main() -> int:
         return 2
 
     role_prompt = load_role_prompt(args.role)
-    model = args.model or ROLES[args.role]["default_model"]
-    cmd, stdin_payload = build_invocation(args.role, model, role_prompt, brief)
+    matrix = get_roles_matrix()
+    model = args.model or matrix[args.role]["default_model"]
+    backend = matrix[args.role]["backend"]
+
+    # Special handling for agy backend: check for Unix socket bridge first, then direct host CLI.
+    if backend == "agy":
+        combined_prompt = f"{role_prompt}\n\n---\n\n{brief}"
+        sock = find_agy_socket()
+        if sock:
+            return execute_via_agy_socket(sock, combined_prompt, model, workdir, args.timeout)
+        if shutil.which("agy"):
+            cmd = ["agy", "-p", combined_prompt, "--model", model, "--output-format", "text"]
+            try:
+                proc = subprocess.run(cmd, cwd=workdir, timeout=args.timeout)
+                return proc.returncode
+            except subprocess.TimeoutExpired:
+                print(f"delegate: agy role '{args.role}' timed out after {args.timeout}s", file=sys.stderr)
+                return 124
+            except FileNotFoundError:
+                print("delegate: agy executable not found", file=sys.stderr)
+                return 127
+        print(
+            f"delegate: agy backend requested, but neither agy.sock nor local agy binary was found.\n"
+            f"Run dss-cli on the host or start the agy bridge.",
+            file=sys.stderr,
+        )
+        return 127
+
+    cmd, stdin_payload = build_invocation(args.role, model, role_prompt, brief, matrix)
 
     try:
         proc = subprocess.run(cmd, input=stdin_payload, text=True, cwd=workdir, timeout=args.timeout)
         return proc.returncode
     except subprocess.TimeoutExpired:
         print(
-            f"delegate: role '{args.role}' ({ROLES[args.role]['backend']}, model={model}) "
+            f"delegate: role '{args.role}' ({backend}, model={model}) "
             f"timed out after {args.timeout}s",
             file=sys.stderr,
         )

@@ -19,6 +19,9 @@ Multi-model security & engineering harness (**Gemini CLI + Claude Code**) runnin
 - **Two Runtimes (`runtime`):**
   - **`docker`** *(recommended)* — isolated container (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `egress-proxy` allowlist, read-only rules, short-lived GitHub App token, `NODE_USE_ENV_PROXY=1`).
   - **`native`** — local host `gemini`/`claude` CLIs without Docker isolation, with `cmd-guard` and `delegate` active via `PATH`.
+- **Antigravity (`agy`) / Google AI Ultra Integration (0 API Token Billing):**
+  - Use `dss-cli --agy` or set `HARNESS_BACKEND="agy"` in `config.env`.
+  - All LLM worker roles (`executor`, `reviewer`, `poc-tester`, `security-reviewer`) consume your **Google AI Ultra subscription** via the host `agy` binary (`gemini-4-neon-medium` and `claude-opus-5-5-medium`), bridging over an isolated Unix domain socket (`.run/agy.sock`) into the container with **zero per-token API billing**.
 - **Flexible Auth (API & OAuth):**
   - **Gemini:** `GEMINI_API_KEY` (in `agent.env` or shell env).
   - **Claude:** `ANTHROPIC_API_KEY` (API) **or** Claude OAuth (`dss-cli --claude-mod` → `/login`).

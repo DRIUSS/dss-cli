@@ -19,7 +19,19 @@ hard security boundaries at the container and OS levels.
 Every worker model can be overridden per invocation with `delegate --model <model>` or via environment variables
 (`HARNESS_EXECUTOR_MODEL`, `HARNESS_REVIEWER_MODEL`, `HARNESS_POC_MODEL`, `HARNESS_SECURITY_REVIEWER_MODEL`).
 
-## 3. Worker Bridge (`delegate`)
+## 3. Worker Bridge (`delegate`) & Antigravity (`agy`) Integration
+
+`delegate` (`/usr/local/bin/delegate`, Python 3 stdlib) supports two execution backends:
+
+1. **Standard Backend (`HARNESS_BACKEND=standard`):**
+   - `executor` & `reviewer` -> `claude -p` (under `managed-settings.json`).
+   - `poc-tester` & `security-reviewer` -> `gemini -p` (under `cmd-guard`).
+2. **Antigravity Backend (`HARNESS_BACKEND=agy` / `dss-cli --agy`):**
+   - Routes workers through the host's authenticated `agy` CLI using an active **Google AI Ultra subscription**:
+     - `executor` & `reviewer` -> `claude-opus-5-5-medium`
+     - `poc-tester` & `security-reviewer` -> `gemini-4-neon-medium`
+   - In Docker mode, communication passes through an isolated host Unix domain socket (`.run/agy.sock` -> `/run/harness/agy.sock`) via `bin/agy-bridge.py`. Host D-Bus and session keyrings never leak into the container, and **zero per-token API billing** is incurred.
+   - In Native mode, `delegate` invokes host `agy` directly.
 
 `delegate` (`/usr/local/bin/delegate`, Python 3 stdlib):
 

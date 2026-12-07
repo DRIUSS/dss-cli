@@ -21,6 +21,7 @@ _ORIG_CLAUDE_MODEL="${CLAUDE_MODEL-}"
 _ORIG_HARNESS_ORCH="${HARNESS_ORCH-}"
 _ORIG_HARNESS_MODE="${HARNESS_MODE-}"
 _ORIG_HARNESS_RUNTIME="${HARNESS_RUNTIME-}"
+_ORIG_HARNESS_BACKEND="${HARNESS_BACKEND-}"
 
 if [[ -r "$REPO_DIR/config.env" ]]; then
   # shellcheck disable=SC1091
@@ -41,6 +42,7 @@ fi
 [[ -n "$_ORIG_HARNESS_ORCH" ]] && HARNESS_ORCH="$_ORIG_HARNESS_ORCH"
 [[ -n "$_ORIG_HARNESS_MODE" ]] && HARNESS_MODE="$_ORIG_HARNESS_MODE"
 [[ -n "$_ORIG_HARNESS_RUNTIME" ]] && HARNESS_RUNTIME="$_ORIG_HARNESS_RUNTIME"
+[[ -n "$_ORIG_HARNESS_BACKEND" ]] && HARNESS_BACKEND="$_ORIG_HARNESS_BACKEND"
 
 export ROOT="${HARNESS_ROOT:-$HOME/workspace}"
 export AGENT_HOME="$REPO_DIR/home"
@@ -56,6 +58,7 @@ export GH_APP_DIR="${GH_APP_DIR:-$HOME/.config/dss-cli}"
 export GEMINI_MODEL="${GEMINI_MODEL:-gemini-4-neon}"
 export CLAUDE_MODEL="${CLAUDE_MODEL:-opus}"
 export COMPOSE_PROJECT_NAME="dss-cli"
+export HARNESS_BACKEND="${HARNESS_BACKEND:-standard}"
 
 usage() {
   cat <<'USAGE'
@@ -67,6 +70,8 @@ Modes:
   --claude           Alias for --claude-mod
 
 Runtimes:
+  --agy              Use Antigravity (agy) backend with Google AI Ultra subscription
+  --backend <name>   Worker backend: standard (default) or agy
   --docker           Run inside isolated Docker sandbox (default, recommended)
   --native           Run local gemini/claude on host without Docker (with cmd-guard + delegate)
 
@@ -99,6 +104,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --sec-mod)             MODE="sec-mod"; shift ;;
     --claude-mod|--claude) MODE="claude-mod"; shift ;;
+    --agy)                 HARNESS_BACKEND="agy"; shift ;;
+    --backend)             HARNESS_BACKEND="$2"; shift 2 ;;
+    --backend=*)           HARNESS_BACKEND="${1#*=}"; shift ;;
     --docker)              RUNTIME="docker"; shift ;;
     --native)              RUNTIME="native"; shift ;;
     --check)               ACTION="check"; shift ;;
@@ -237,13 +245,31 @@ run_preflight() {
     echo "  [WARN] AGENT_ENV not found: $AGENT_ENV (using shell env / OAuth only)"
   fi
 
-  if env_has_key GEMINI_API_KEY; then
-    echo "  [OK]   GEMINI_API_KEY: set"
-  elif [[ "$MODE" == "sec-mod" ]]; then
-    echo "  [MISS] GEMINI_API_KEY: not set (required for sec-mod — add to $AGENT_ENV or export in shell)"
-    missing_req=1
+  if [[ "${HARNESS_BACKEND:-standard}" == "agy" ]]; then
+    echo "  [OK]   Backend: agy (Google AI Ultra subscription, no API key billing)"
+    if command -v agy >/dev/null 2>&1; then
+      local agy_path
+      agy_path="$(command -v agy)"
+      echo "  [OK]   Host agy binary: $agy_path"
+      if agy usage >/dev/null 2>&1; then
+        echo "  [OK]   Google AI Ultra quota: verified active via agy usage"
+      else
+        echo "  [WARN] agy usage returned non-zero (run 'agy' on host to verify login)"
+      fi
+    else
+      echo "  [MISS] Host agy binary not found in PATH"
+      missing_req=1
+    fi
   else
-    echo "  [INFO] GEMINI_API_KEY: not set (only needed for sec-mod)"
+    echo "  [INFO] Backend: standard (Claude Code + Gemini API)"
+    if env_has_key GEMINI_API_KEY; then
+      echo "  [OK]   GEMINI_API_KEY: set"
+    elif [[ "$MODE" == "sec-mod" ]]; then
+      echo "  [MISS] GEMINI_API_KEY: not set (required for standard sec-mod — add to $AGENT_ENV or export in shell)"
+      missing_req=1
+    else
+      echo "  [INFO] GEMINI_API_KEY: not set (only needed for sec-mod)"
+    fi
   fi
 
   local has_claude_api=0 has_claude_oauth=0
@@ -411,6 +437,7 @@ setup_native_wrappers() {
   export HARNESS_RULES_DIR="$REPO_DIR/rules"
   export HARNESS_CLAUDE_SETTINGS="$REPO_DIR/rules/settings.json"
   export HARNESS_ROOT="$ROOT"
+  export HARNESS_BACKEND="${HARNESS_BACKEND:-standard}"
   unset HARNESS_REAL_BIN_DIR
 }
 
@@ -609,7 +636,35 @@ fi
 
 prepare_rules_and_home
 
+AGY_BRIDGE_PID=""
+cleanup_agy_bridge() {
+  if [[ -n "$AGY_BRIDGE_PID" ]]; then
+    kill "$AGY_BRIDGE_PID" 2>/dev/null || true
+    wait "$AGY_BRIDGE_PID" 2>/dev/null || true
+  fi
+  rm -f "$REPO_DIR/.run/agy.sock" "$REPO_DIR/.run/compose.agy.yml"
+}
+trap cleanup_agy_bridge EXIT INT TERM
+
 COMPOSE=(docker compose -f compose.yml)
+
+if [[ "${HARNESS_BACKEND:-standard}" == "agy" ]]; then
+  python3 "$REPO_DIR/bin/agy-bridge.py" --socket "$REPO_DIR/.run/agy.sock" >/dev/null 2>&1 &
+  AGY_BRIDGE_PID=$!
+  for _ in {1..25}; do
+    [[ -S "$REPO_DIR/.run/agy.sock" ]] && break
+    sleep 0.1
+  done
+  cat > "$REPO_DIR/.run/compose.agy.yml" <<'YAML'
+services:
+  claude:
+    volumes:
+      - "./.run/agy.sock:/run/harness/agy.sock:rw"
+    environment:
+      - HARNESS_BACKEND=agy
+YAML
+  COMPOSE+=(-f "$REPO_DIR/.run/compose.agy.yml")
+fi
 if [[ -d "$ROOT/obsidian" ]]; then
   cat > .run/compose.docs.yml <<'YAML'
 services:
